@@ -388,13 +388,13 @@ class TestClientCertFile:
         assert cert_path.read_text() == generated_cert
 
     @pytest.mark.usefixtures("mock_mqtt_setup")
-    async def test_successful_setup_removes_cert_files_without_issue(
+    async def test_startup_removes_cert_files_without_issue(
         self,
         hass: HomeAssistant,
         mock_entry,
         mock_config_entry_data,
     ):
-        """Test that setup keeps only cert files of entries with an open issue."""
+        """Test that startup keeps only cert files of entries with an open issue."""
         pending_entry, disabled_entry = (
             MockConfigEntry(
                 domain=DOMAIN,
@@ -446,23 +446,8 @@ class TestClientCertFile:
             await hass.async_block_till_done()
 
         assert mock_entry.state == ConfigEntryState.LOADED
-        assert "Failed to remove client certificate files: denied" in caplog.text
-
-    @pytest.mark.usefixtures("mock_mqtt_setup")
-    async def test_successful_setup_removes_empty_cert_dir(
-        self,
-        hass: HomeAssistant,
-        mock_entry,
-    ):
-        """Test that setup removes the cert directory once it is empty."""
-        mock_entry.add_to_hass(hass)
-        cert_path = _cert_path(hass, mock_entry.entry_id)
-        _write_cert(cert_path)
-
-        await hass.config_entries.async_setup(mock_entry.entry_id)
-        await hass.async_block_till_done()
-
-        assert not cert_path.parent.exists()
+        assert "Failed to remove stale client certificate files: denied" in caplog.text
+        assert "Failed to remove client certificate file: denied" in caplog.text
 
     @pytest.mark.usefixtures("mock_mqtt_setup")
     async def test_successful_setup_without_cert_dir(
@@ -499,7 +484,7 @@ class TestClientCertFile:
         assert not async_get_issue_registry(hass).async_get_issue(
             DOMAIN, f"cert_upload_{mock_entry.entry_id}"
         )
-        assert not cert_path.parent.exists()
+        assert not cert_path.exists()
 
 
 class TestCertificateEnrolment:

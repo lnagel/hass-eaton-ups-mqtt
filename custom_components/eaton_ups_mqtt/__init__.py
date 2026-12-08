@@ -7,8 +7,6 @@ https://github.com/lnagel/hass-eaton-ups
 
 from __future__ import annotations
 
-import asyncio
-from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +17,7 @@ from homeassistant.const import (
     Platform,
 )
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.issue_registry import (
     IssueSeverity,
@@ -27,7 +26,6 @@ from homeassistant.helpers.issue_registry import (
 )
 from homeassistant.helpers.issue_registry import async_get as async_get_issue_registry
 from homeassistant.loader import async_get_loaded_integration
-from homeassistant.util.hass_dict import HassKey
 
 from .api import (
     EatonUpsClientAuthenticationError,
@@ -56,6 +54,7 @@ from .enrolment import EnrolmentResult, async_enrol_client_certificate
 
 if TYPE_CHECKING:
     from homeassistant.core import Event, HomeAssistant
+    from homeassistant.helpers.typing import ConfigType
 
     from .data import EatonUpsConfigEntry
 
@@ -65,7 +64,27 @@ PLATFORMS: list[Platform] = [
 ]
 
 ISSUE_ID_CERT_UPLOAD = "cert_upload_{entry_id}"
-CERT_FILE_LOCK: HassKey[asyncio.Lock] = HassKey(f"{DOMAIN}_cert_file_lock")
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
+    """Remove client certificate files of entries without a cert upload issue."""
+    issue_registry = async_get_issue_registry(hass)
+    keep_entry_ids = {
+        entry.entry_id
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if issue_registry.async_get_issue(
+            DOMAIN, ISSUE_ID_CERT_UPLOAD.format(entry_id=entry.entry_id)
+        )
+    }
+    try:
+        await hass.async_add_executor_job(
+            _remove_stale_cert_files, hass.config.config_dir, keep_entry_ids
+        )
+    except OSError as err:
+        LOGGER.warning("Failed to remove stale client certificate files: %s", err)
+    return True
 
 
 # https://developers.home-assistant.io/docs/config_entries_index/#setting-up-an-entry
@@ -217,7 +236,14 @@ def _write_cert_file(config_path: str, entry_id: str, client_cert: str) -> None:
     cert_path.write_text(client_cert)
 
 
-def _remove_cert_files(config_path: str, keep_entry_ids: set[str]) -> None:
+def _remove_cert_file(config_path: str, entry_id: str) -> None:
+    """Remove the client certificate PEM of an entry (runs in executor)."""
+    (Path(config_path) / "www" / DOMAIN / _get_cert_filename(entry_id)).unlink(
+        missing_ok=True
+    )
+
+
+def _remove_stale_cert_files(config_path: str, keep_entry_ids: set[str]) -> None:
     """Remove client certificate PEMs of all but the kept entries (in executor)."""
     www_dir = Path(config_path) / "www" / DOMAIN
     if not www_dir.is_dir():
@@ -226,8 +252,6 @@ def _remove_cert_files(config_path: str, keep_entry_ids: set[str]) -> None:
     for cert_path in www_dir.glob(_get_cert_filename("*")):
         if cert_path.name not in keep:
             cert_path.unlink(missing_ok=True)
-    with suppress(OSError):
-        www_dir.rmdir()
 
 
 async def _async_enrol_client_certificate(
@@ -256,56 +280,41 @@ async def _async_create_cert_upload_issue(
     instructions: str = CERT_UPLOAD_INSTRUCTIONS,
 ) -> None:
     """Create a repairs issue with client certificate upload instructions."""
+    await hass.async_add_executor_job(
+        _write_cert_file,
+        hass.config.config_dir,
+        entry.entry_id,
+        entry.data[CONF_CLIENT_CERT],
+    )
     download_url = f"/local/{DOMAIN}/{_get_cert_filename(entry.entry_id)}"
-    async with _cert_file_lock(hass):
-        await hass.async_add_executor_job(
-            _write_cert_file,
-            hass.config.config_dir,
-            entry.entry_id,
-            entry.data[CONF_CLIENT_CERT],
-        )
-        async_create_issue(
-            hass,
-            DOMAIN,
-            issue_id,
-            is_fixable=False,
-            severity=IssueSeverity.WARNING,
-            translation_key="cert_upload_required",
-            translation_placeholders={
-                "instructions": instructions.format(
-                    host=host,
-                    download_step=CERT_DOWNLOAD_STEP_LINK.format(
-                        download_url=download_url,
-                    ),
+    async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        is_fixable=False,
+        severity=IssueSeverity.WARNING,
+        translation_key="cert_upload_required",
+        translation_placeholders={
+            "instructions": instructions.format(
+                host=host,
+                download_step=CERT_DOWNLOAD_STEP_LINK.format(
+                    download_url=download_url,
                 ),
-            },
-        )
+            ),
+        },
+    )
 
 
 async def _async_clear_cert_upload_issue(
     hass: HomeAssistant, entry: EatonUpsConfigEntry
 ) -> None:
-    """Delete the cert upload issue and certificate files of no open issue."""
-    issue_registry = async_get_issue_registry(hass)
-    async with _cert_file_lock(hass):
-        async_delete_issue(
-            hass, DOMAIN, ISSUE_ID_CERT_UPLOAD.format(entry_id=entry.entry_id)
+    """Delete the cert upload issue and certificate file of an entry."""
+    async_delete_issue(
+        hass, DOMAIN, ISSUE_ID_CERT_UPLOAD.format(entry_id=entry.entry_id)
+    )
+    try:
+        await hass.async_add_executor_job(
+            _remove_cert_file, hass.config.config_dir, entry.entry_id
         )
-        keep_entry_ids = {
-            other.entry_id
-            for other in hass.config_entries.async_entries(DOMAIN)
-            if issue_registry.async_get_issue(
-                DOMAIN, ISSUE_ID_CERT_UPLOAD.format(entry_id=other.entry_id)
-            )
-        }
-        try:
-            await hass.async_add_executor_job(
-                _remove_cert_files, hass.config.config_dir, keep_entry_ids
-            )
-        except OSError as err:
-            LOGGER.warning("Failed to remove client certificate files: %s", err)
-
-
-def _cert_file_lock(hass: HomeAssistant) -> asyncio.Lock:
-    """Return the lock serialising client certificate file changes."""
-    return hass.data.setdefault(CERT_FILE_LOCK, asyncio.Lock())
+    except OSError as err:
+        LOGGER.warning("Failed to remove client certificate file: %s", err)
