@@ -435,6 +435,27 @@ class TestClientCertFile:
         assert "Failed to remove stale client certificate files: denied" in caplog.text
         assert "Failed to remove client certificate file: denied" in caplog.text
 
+    async def test_cert_file_write_failure_still_creates_issue(
+        self,
+        hass: HomeAssistant,
+        mock_entry,
+        mock_enrol,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """Test that a cert file that cannot be written only logs a warning."""
+        mock_enrol.return_value = EnrolmentResult.PAIRING_CLOSED
+        mock_entry.add_to_hass(hass)
+
+        with patch.object(Path, "write_text", side_effect=PermissionError("denied")):
+            await hass.config_entries.async_setup(mock_entry.entry_id)
+            await hass.async_block_till_done()
+
+        assert mock_entry.state == ConfigEntryState.SETUP_RETRY
+        assert async_get_issue_registry(hass).async_get_issue(
+            DOMAIN, f"cert_upload_{mock_entry.entry_id}"
+        )
+        assert "Failed to write client certificate file: denied" in caplog.text
+
     @pytest.mark.usefixtures("mock_mqtt_setup")
     async def test_successful_setup_without_cert_dir(
         self,

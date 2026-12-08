@@ -265,12 +265,6 @@ async def _async_create_cert_upload_issue(
     instructions: str = CERT_UPLOAD_INSTRUCTIONS,
 ) -> None:
     """Create a repairs issue with client certificate upload instructions."""
-    await hass.async_add_executor_job(
-        _write_cert_file,
-        hass.config.config_dir,
-        entry.entry_id,
-        entry.data[CONF_CLIENT_CERT],
-    )
     download_url = f"/local/{DOMAIN}/{_get_cert_filename(entry.entry_id)}"
     async_create_issue(
         hass,
@@ -288,6 +282,15 @@ async def _async_create_cert_upload_issue(
             ),
         },
     )
+    try:
+        await hass.async_add_executor_job(
+            _write_cert_file,
+            hass.config.config_dir,
+            entry.entry_id,
+            entry.data[CONF_CLIENT_CERT],
+        )
+    except OSError as err:
+        LOGGER.warning("Failed to write client certificate file: %s", err)
 
 
 async def _async_clear_cert_upload_issue(

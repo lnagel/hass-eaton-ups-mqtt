@@ -43,7 +43,7 @@ A Home Assistant integration that connects to Eaton UPS devices through their Ne
 3. Continue with the integration setup when prompted.
 4. Enter your UPS hostname/IP and MQTT port (certificates are auto-generated).
 5. Start **Pairing with clients** under **Settings > Certificate** in your UPS web interface, and the client certificate is uploaded automatically. Otherwise, check **Settings > System > Repairs** to download the client certificate and import it in the UPS web interface.
-   While that repair is open, the client certificate (without its private key) can be downloaded from `/local/eaton_ups_mqtt/` without logging in. It is deleted once the UPS accepts it.
+   While that repair is open, the client certificate (without its private key) can be downloaded from `/local/eaton_ups_mqtt/` without logging in. It is deleted once Home Assistant connects with it.
 
 ## Configuration
 
