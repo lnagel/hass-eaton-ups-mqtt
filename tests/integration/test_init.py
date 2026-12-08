@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_PORT, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.issue_registry import async_get as async_get_issue_registry
@@ -338,50 +338,36 @@ class TestStopDisconnect:
         mock_mqtt_setup.async_disconnect.assert_called_once()
 
 
+def _cert_path(hass: HomeAssistant, entry_id: str) -> Path:
+    return Path(hass.config.path("www", DOMAIN, f"eaton_ups_client_{entry_id}.pem"))
+
+
+def _write_cert(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(MOCK_CLIENT_CERT)
+
+
 class TestClientCertFile:
-    """Tests for client certificate file saving."""
+    """Tests for the client certificate download file."""
 
-    async def test_cert_file_saved_on_successful_setup(
-        self,
-        hass: HomeAssistant,
-        mock_entry,
-        mock_mqtt_setup,
-    ):
-        """Test that cert file is always saved to www/ during setup."""
-        mock_entry.add_to_hass(hass)
-
-        await hass.config_entries.async_setup(mock_entry.entry_id)
-        await hass.async_block_till_done()
-
-        cert_path = Path(
-            hass.config.path(
-                "www",
-                DOMAIN,
-                f"eaton_ups_client_{mock_entry.entry_id}.pem",
-            )
-        )
-        assert cert_path.exists()
-        assert cert_path.read_text() == MOCK_CLIENT_CERT
-
-    async def test_cert_file_saved_on_cert_generation(
+    @pytest.mark.usefixtures("mock_mqtt_setup")
+    async def test_cert_file_saved_with_upload_issue(
         self,
         hass: HomeAssistant,
         mock_entry_no_certs,
-        mock_mqtt_setup,
     ):
-        """Test that cert file is saved when certs are auto-generated."""
+        """Test that cert file is saved when the cert upload issue is created."""
         mock_entry_no_certs.add_to_hass(hass)
 
         generated_cert = "-----BEGIN CERTIFICATE-----\nGEN\n-----END CERTIFICATE-----"
         generated_key = (
             "-----BEGIN RSA PRIVATE KEY-----\nGEN\n-----END RSA PRIVATE KEY-----"
         )
-        server_cert = "-----BEGIN CERTIFICATE-----\nFETCHED\n-----END CERTIFICATE-----"
 
         with (
             patch(
                 "custom_components.eaton_ups_mqtt.async_fetch_server_certificate",
-                return_value=server_cert,
+                return_value=MOCK_SERVER_CERT,
             ),
             patch(
                 "custom_components.eaton_ups_mqtt.async_generate_client_certificate",
@@ -391,15 +377,121 @@ class TestClientCertFile:
             await hass.config_entries.async_setup(mock_entry_no_certs.entry_id)
             await hass.async_block_till_done()
 
-        cert_path = Path(
-            hass.config.path(
-                "www",
-                DOMAIN,
-                f"eaton_ups_client_{mock_entry_no_certs.entry_id}.pem",
-            )
+        assert async_get_issue_registry(hass).async_get_issue(
+            DOMAIN, f"cert_upload_{mock_entry_no_certs.entry_id}"
         )
-        assert cert_path.exists()
+        cert_path = _cert_path(hass, mock_entry_no_certs.entry_id)
         assert cert_path.read_text() == generated_cert
+
+    @pytest.mark.usefixtures("mock_mqtt_setup")
+    async def test_startup_removes_all_cert_files(
+        self,
+        hass: HomeAssistant,
+        mock_entry,
+        mock_config_entry_data,
+    ):
+        """Test that startup removes the cert files of all entries."""
+        disabled_entry = MockConfigEntry(
+            domain=DOMAIN,
+            data=mock_config_entry_data,
+            entry_id="disabled_entry_id",
+            disabled_by=ConfigEntryDisabler.USER,
+        )
+        disabled_entry.add_to_hass(hass)
+        mock_entry.add_to_hass(hass)
+        cert_paths = [
+            _cert_path(hass, entry_id)
+            for entry_id in (
+                mock_entry.entry_id,
+                disabled_entry.entry_id,
+                "removed_entry_id",
+            )
+        ]
+        for path in cert_paths:
+            _write_cert(path)
+
+        await hass.config_entries.async_setup(mock_entry.entry_id)
+        await hass.async_block_till_done()
+
+        assert mock_entry.state == ConfigEntryState.LOADED
+        assert not any(path.exists() for path in cert_paths)
+
+    @pytest.mark.usefixtures("mock_mqtt_setup")
+    async def test_cert_file_removal_failure_does_not_fail_setup(
+        self,
+        hass: HomeAssistant,
+        mock_entry,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """Test that a cert file that cannot be removed only logs a warning."""
+        mock_entry.add_to_hass(hass)
+        _write_cert(_cert_path(hass, mock_entry.entry_id))
+
+        with patch.object(Path, "unlink", side_effect=PermissionError("denied")):
+            await hass.config_entries.async_setup(mock_entry.entry_id)
+            await hass.async_block_till_done()
+
+        assert mock_entry.state == ConfigEntryState.LOADED
+        assert "Failed to remove stale client certificate files: denied" in caplog.text
+        assert "Failed to remove client certificate file: denied" in caplog.text
+
+    async def test_cert_file_write_failure_still_creates_issue(
+        self,
+        hass: HomeAssistant,
+        mock_entry,
+        mock_enrol,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """Test that a cert file that cannot be written only logs a warning."""
+        mock_enrol.return_value = EnrolmentResult.PAIRING_CLOSED
+        mock_entry.add_to_hass(hass)
+
+        with patch.object(Path, "write_text", side_effect=PermissionError("denied")):
+            await hass.config_entries.async_setup(mock_entry.entry_id)
+            await hass.async_block_till_done()
+
+        assert mock_entry.state == ConfigEntryState.SETUP_RETRY
+        assert async_get_issue_registry(hass).async_get_issue(
+            DOMAIN, f"cert_upload_{mock_entry.entry_id}"
+        )
+        assert "Failed to write client certificate file: denied" in caplog.text
+
+    @pytest.mark.usefixtures("mock_mqtt_setup")
+    async def test_successful_setup_without_cert_dir(
+        self,
+        hass: HomeAssistant,
+        mock_entry,
+    ):
+        """Test that setup without a cert directory does not create one."""
+        mock_entry.add_to_hass(hass)
+
+        await hass.config_entries.async_setup(mock_entry.entry_id)
+        await hass.async_block_till_done()
+
+        assert mock_entry.state == ConfigEntryState.LOADED
+        assert not _cert_path(hass, mock_entry.entry_id).parent.exists()
+
+    async def test_remove_entry_deletes_issue_and_cert_file(
+        self,
+        hass: HomeAssistant,
+        mock_entry,
+        mock_mqtt_setup,
+    ):
+        """Test that removing an entry deletes its cert upload issue and file."""
+        mock_mqtt_setup.async_setup.side_effect = AUTHENTICATION_FAILURE
+        mock_entry.add_to_hass(hass)
+        await hass.config_entries.async_setup(mock_entry.entry_id)
+        await hass.async_block_till_done()
+        cert_path = _cert_path(hass, mock_entry.entry_id)
+        assert cert_path.exists()
+
+        await hass.config_entries.async_remove(mock_entry.entry_id)
+        await hass.async_block_till_done()
+
+        assert not async_get_issue_registry(hass).async_get_issue(
+            DOMAIN, f"cert_upload_{mock_entry.entry_id}"
+        )
+        assert not cert_path.exists()
 
 
 class TestCertificateEnrolment:
@@ -467,6 +559,8 @@ class TestCertificateEnrolment:
         issue = self._get_issue(hass, mock_entry_no_certs)
         assert issue is not None
         assert "Pairing with clients" in issue.translation_placeholders["instructions"]
+        cert_path = _cert_path(hass, mock_entry_no_certs.entry_id)
+        assert cert_path.read_text() == MOCK_CLIENT_CERT
 
     async def _setup_then_retry(
         self, hass: HomeAssistant, entry: MockConfigEntry, mock_enrol, enrolment
@@ -514,6 +608,7 @@ class TestCertificateEnrolment:
 
         assert mock_entry_no_certs.state == ConfigEntryState.LOADED
         assert self._get_issue(hass, mock_entry_no_certs) is None
+        assert not _cert_path(hass, mock_entry_no_certs.entry_id).exists()
 
     @pytest.mark.parametrize("failure", CONNECTION_FAILURES)
     async def test_failed_connection_uploads_and_retries(

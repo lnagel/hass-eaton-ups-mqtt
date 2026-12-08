@@ -17,6 +17,7 @@ from homeassistant.const import (
     Platform,
 )
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.issue_registry import (
     IssueSeverity,
@@ -53,6 +54,7 @@ from .enrolment import EnrolmentResult, async_enrol_client_certificate
 
 if TYPE_CHECKING:
     from homeassistant.core import Event, HomeAssistant
+    from homeassistant.helpers.typing import ConfigType
 
     from .data import EatonUpsConfigEntry
 
@@ -62,6 +64,17 @@ PLATFORMS: list[Platform] = [
 ]
 
 ISSUE_ID_CERT_UPLOAD = "cert_upload_{entry_id}"
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
+    """Remove client certificate files; entries still needing one rewrite it."""
+    try:
+        await hass.async_add_executor_job(_remove_cert_files, hass.config.config_dir)
+    except OSError as err:
+        LOGGER.warning("Failed to remove stale client certificate files: %s", err)
+    return True
 
 
 # https://developers.home-assistant.io/docs/config_entries_index/#setting-up-an-entry
@@ -98,11 +111,6 @@ async def async_setup_entry(
     if certs_generated:
         hass.config_entries.async_update_entry(entry, data=data)
 
-    # Always save client cert to www/ for download via /local/ URL
-    await hass.async_add_executor_job(
-        _write_cert_file, hass.config.config_dir, entry.entry_id, data[CONF_CLIENT_CERT]
-    )
-
     issue_id = ISSUE_ID_CERT_UPLOAD.format(entry_id=entry.entry_id)
     host = data[CONF_HOST]
 
@@ -111,7 +119,7 @@ async def async_setup_entry(
         enrolment = await _async_enrol_client_certificate(hass, entry, data)
         if certs_generated and not enrolment.trusted:
             # Skip MQTT until the generated cert is imported; HA retries
-            _create_cert_upload_issue(hass, entry, host, issue_id)
+            await _async_create_cert_upload_issue(hass, entry, host, issue_id)
             msg = "Waiting for client certificate to be uploaded to UPS"
             raise ConfigEntryNotReady(msg)
 
@@ -153,11 +161,11 @@ async def async_setup_entry(
         # Only show cert upload instructions for authentication/TLS errors
         cause = err.__cause__ or err
         if isinstance(cause, EatonUpsClientAuthenticationError):
-            _create_cert_upload_issue(hass, entry, host, issue_id)
+            await _async_create_cert_upload_issue(hass, entry, host, issue_id)
         raise
 
     # Connection succeeded — delete any pending cert upload issue
-    async_delete_issue(hass, DOMAIN, issue_id)
+    await _async_clear_cert_upload_issue(hass, entry)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_update_entry))
@@ -174,6 +182,14 @@ async def async_unload_entry(
 ) -> None:
     """Handle removal of an entry."""
     await hass.config_entries.async_unload_platforms_or_raise(entry, PLATFORMS)
+
+
+async def async_remove_entry(
+    hass: HomeAssistant,
+    entry: EatonUpsConfigEntry,
+) -> None:
+    """Delete the cert upload issue and certificate file of a removed entry."""
+    await _async_clear_cert_upload_issue(hass, entry)
 
 
 async def async_update_entry(
@@ -210,6 +226,19 @@ def _write_cert_file(config_path: str, entry_id: str, client_cert: str) -> None:
     cert_path.write_text(client_cert)
 
 
+def _remove_cert_file(config_path: str, entry_id: str) -> None:
+    """Remove the client certificate PEM of an entry (runs in executor)."""
+    (Path(config_path) / "www" / DOMAIN / _get_cert_filename(entry_id)).unlink(
+        missing_ok=True
+    )
+
+
+def _remove_cert_files(config_path: str) -> None:
+    """Remove the client certificate PEMs of all entries (runs in executor)."""
+    for cert_path in (Path(config_path) / "www" / DOMAIN).glob(_get_cert_filename("*")):
+        cert_path.unlink()
+
+
 async def _async_enrol_client_certificate(
     hass: HomeAssistant, entry: EatonUpsConfigEntry, data: dict[str, Any]
 ) -> EnrolmentResult:
@@ -220,7 +249,7 @@ async def _async_enrol_client_certificate(
     )
     if enrolment is EnrolmentResult.PAIRING_CLOSED:
         issue_id = ISSUE_ID_CERT_UPLOAD.format(entry_id=entry.entry_id)
-        _create_cert_upload_issue(
+        await _async_create_cert_upload_issue(
             hass, entry, host, issue_id, CERT_PAIRING_INSTRUCTIONS
         )
         msg = "Waiting for pairing with clients to be started on UPS"
@@ -228,7 +257,7 @@ async def _async_enrol_client_certificate(
     return enrolment
 
 
-def _create_cert_upload_issue(
+async def _async_create_cert_upload_issue(
     hass: HomeAssistant,
     entry: EatonUpsConfigEntry,
     host: str,
@@ -253,3 +282,27 @@ def _create_cert_upload_issue(
             ),
         },
     )
+    try:
+        await hass.async_add_executor_job(
+            _write_cert_file,
+            hass.config.config_dir,
+            entry.entry_id,
+            entry.data[CONF_CLIENT_CERT],
+        )
+    except OSError as err:
+        LOGGER.warning("Failed to write client certificate file: %s", err)
+
+
+async def _async_clear_cert_upload_issue(
+    hass: HomeAssistant, entry: EatonUpsConfigEntry
+) -> None:
+    """Delete the cert upload issue and certificate file of an entry."""
+    async_delete_issue(
+        hass, DOMAIN, ISSUE_ID_CERT_UPLOAD.format(entry_id=entry.entry_id)
+    )
+    try:
+        await hass.async_add_executor_job(
+            _remove_cert_file, hass.config.config_dir, entry.entry_id
+        )
+    except OSError as err:
+        LOGGER.warning("Failed to remove client certificate file: %s", err)
