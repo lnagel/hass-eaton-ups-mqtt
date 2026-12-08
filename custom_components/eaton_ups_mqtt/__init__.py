@@ -69,19 +69,9 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
-    """Remove client certificate files of entries without a cert upload issue."""
-    issue_registry = async_get_issue_registry(hass)
-    keep_entry_ids = {
-        entry.entry_id
-        for entry in hass.config_entries.async_entries(DOMAIN)
-        if issue_registry.async_get_issue(
-            DOMAIN, ISSUE_ID_CERT_UPLOAD.format(entry_id=entry.entry_id)
-        )
-    }
+    """Remove client certificate files; entries still needing one rewrite it."""
     try:
-        await hass.async_add_executor_job(
-            _remove_stale_cert_files, hass.config.config_dir, keep_entry_ids
-        )
+        await hass.async_add_executor_job(_remove_cert_files, hass.config.config_dir)
     except OSError as err:
         LOGGER.warning("Failed to remove stale client certificate files: %s", err)
     return True
@@ -243,15 +233,10 @@ def _remove_cert_file(config_path: str, entry_id: str) -> None:
     )
 
 
-def _remove_stale_cert_files(config_path: str, keep_entry_ids: set[str]) -> None:
-    """Remove client certificate PEMs of all but the kept entries (in executor)."""
-    www_dir = Path(config_path) / "www" / DOMAIN
-    if not www_dir.is_dir():
-        return
-    keep = {_get_cert_filename(entry_id) for entry_id in keep_entry_ids}
-    for cert_path in www_dir.glob(_get_cert_filename("*")):
-        if cert_path.name not in keep:
-            cert_path.unlink(missing_ok=True)
+def _remove_cert_files(config_path: str) -> None:
+    """Remove the client certificate PEMs of all entries (runs in executor)."""
+    for cert_path in (Path(config_path) / "www" / DOMAIN).glob(_get_cert_filename("*")):
+        cert_path.unlink()
 
 
 async def _async_enrol_client_certificate(

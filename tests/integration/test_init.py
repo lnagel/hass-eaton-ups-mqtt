@@ -9,10 +9,6 @@ import pytest
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_PORT, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.issue_registry import (
-    IssueSeverity,
-    async_create_issue,
-)
 from homeassistant.helpers.issue_registry import async_get as async_get_issue_registry
 from pytest_homeassistant.common import MockConfigEntry
 
@@ -388,47 +384,37 @@ class TestClientCertFile:
         assert cert_path.read_text() == generated_cert
 
     @pytest.mark.usefixtures("mock_mqtt_setup")
-    async def test_startup_removes_cert_files_without_issue(
+    async def test_startup_removes_all_cert_files(
         self,
         hass: HomeAssistant,
         mock_entry,
         mock_config_entry_data,
     ):
-        """Test that startup keeps only cert files of entries with an open issue."""
-        pending_entry, disabled_entry = (
-            MockConfigEntry(
-                domain=DOMAIN,
-                data=mock_config_entry_data,
-                entry_id=entry_id,
-                disabled_by=ConfigEntryDisabler.USER,
+        """Test that startup removes the cert files of all entries."""
+        disabled_entry = MockConfigEntry(
+            domain=DOMAIN,
+            data=mock_config_entry_data,
+            entry_id="disabled_entry_id",
+            disabled_by=ConfigEntryDisabler.USER,
+        )
+        disabled_entry.add_to_hass(hass)
+        mock_entry.add_to_hass(hass)
+        cert_paths = [
+            _cert_path(hass, entry_id)
+            for entry_id in (
+                mock_entry.entry_id,
+                disabled_entry.entry_id,
+                "removed_entry_id",
             )
-            for entry_id in ("pending_entry_id", "disabled_entry_id")
-        )
-        for entry in (pending_entry, disabled_entry, mock_entry):
-            entry.add_to_hass(hass)
-        async_create_issue(
-            hass,
-            DOMAIN,
-            f"cert_upload_{pending_entry.entry_id}",
-            is_fixable=False,
-            severity=IssueSeverity.WARNING,
-            translation_key="cert_upload_required",
-        )
-        own_cert = _cert_path(hass, mock_entry.entry_id)
-        pending_cert = _cert_path(hass, pending_entry.entry_id)
-        disabled_cert = _cert_path(hass, disabled_entry.entry_id)
-        removed_cert = _cert_path(hass, "removed_entry_id")
-        for path in (own_cert, pending_cert, disabled_cert, removed_cert):
+        ]
+        for path in cert_paths:
             _write_cert(path)
 
         await hass.config_entries.async_setup(mock_entry.entry_id)
         await hass.async_block_till_done()
 
         assert mock_entry.state == ConfigEntryState.LOADED
-        assert not own_cert.exists()
-        assert not disabled_cert.exists()
-        assert not removed_cert.exists()
-        assert pending_cert.exists()
+        assert not any(path.exists() for path in cert_paths)
 
     @pytest.mark.usefixtures("mock_mqtt_setup")
     async def test_cert_file_removal_failure_does_not_fail_setup(
